@@ -1,0 +1,9 @@
+.env
+.tff/
+/tff
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.html
+.DS_Store
