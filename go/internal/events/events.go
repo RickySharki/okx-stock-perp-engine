@@ -305,11 +305,12 @@ func testRule(ctx context.Context, root string, rule customRule, out io.Writer) 
 	defer tx.Rollback()
 	market := rules.NewMarket(tx, time.Now().UnixMilli(), nil)
 	started := time.Now()
-	result := rule.condition.Eval(market.Resolver(rule.Symbol))
+	result, candles := market.Evaluate(rule.Symbol, rule.condition)
 	return json.NewEncoder(out).Encode(fields{
 		"symbol":  rule.Symbol,
 		"result":  result.Result,
 		"eval_ms": time.Since(started).Milliseconds(),
+		"candles": candles,
 		"values":  result.Values,
 		"missing": result.Missing,
 	})
@@ -491,7 +492,7 @@ func poll(ctx context.Context, db *sql.DB, root string, now int64) error {
 			rows.Close()
 		}
 		for _, symbol := range symbols {
-			result := rule.condition.Eval(market.Resolver(symbol))
+			result, candles := market.Evaluate(symbol, rule.condition)
 			var reset *rules.Result
 			if rule.reset != nil {
 				value := rule.reset.Eval(market.Resolver(symbol))
@@ -505,7 +506,11 @@ func poll(ctx context.Context, db *sql.DB, root string, now int64) error {
 			}
 			if edge.Advance(now, rule.Cooldown, result, reset) {
 				eventID := eventKey(stateID, now)
-				details := fields{"rule_id": rule.ID, "expression": rule.Expr, "priority": rule.Priority, "note": rule.Note, "values": result.Values, "missing": result.Missing}
+				details := fields{
+					"event_id": eventID, "kind": "CUSTOM_RULE", "symbol": symbol, "observed_ms": now,
+					"rule_id": rule.ID, "expression": rule.Expr, "priority": rule.Priority, "note": rule.Note,
+					"values": result.Values, "missing": result.Missing, "candles": candles,
+				}
 				raw, marshalErr := json.Marshal(details)
 				if marshalErr != nil {
 					return marshalErr
@@ -586,7 +591,10 @@ func deliverOne(ctx context.Context, db *sql.DB, root string, client *http.Clien
 	}
 	body := []byte(details)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, route.URL, bytes.NewReader(body))
-	if err == nil {
+	if err != nil {
+		err = errors.New("invalid webhook URL")
+	} else {
+		request.Header.Set("X-TFF-Event-ID", eventID)
 		request.Header.Set("Content-Type", "application/json")
 		request.Header.Set("User-Agent", "tff-webhook/1")
 		if route.Secret != "" {
@@ -604,7 +612,8 @@ func deliverOne(ctx context.Context, db *sql.DB, root string, client *http.Clien
 			}
 			err = fmt.Errorf("HTTP %d", response.StatusCode)
 		} else {
-			err = requestErr
+			// Transport errors may contain secrets embedded in the route URL.
+			err = errors.New("webhook transport failed")
 		}
 	}
 	delay := min(int64(60000), int64(1000)<<min(attempts, 6))

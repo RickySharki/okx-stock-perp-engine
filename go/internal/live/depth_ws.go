@@ -89,7 +89,7 @@ func (api *client) runDepth(ctx context.Context, endpoint string) error {
 		if response != nil {
 			response.Body.Close()
 		}
-		return errors.New("depth dial failed")
+		return networkFailure("depth WS dial", err)
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -103,13 +103,14 @@ func (api *client) runDepth(ctx context.Context, endpoint string) error {
 	}
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if err = conn.WriteJSON(map[string]any{"op": "subscribe", "args": args}); err != nil {
-		return errors.New("depth subscribe failed")
+		return networkFailure("depth WS subscribe", err)
 	}
 	type packet struct {
 		raw      []byte
 		received int64
 	}
 	incoming := make(chan packet)
+	var readFailure error
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -118,6 +119,7 @@ func (api *client) runDepth(ctx context.Context, endpoint string) error {
 			conn.SetReadDeadline(time.Now().Add(27 * time.Second))
 			_, raw, err := conn.ReadMessage()
 			if err != nil {
+				readFailure = networkFailure("depth WS read", err)
 				return
 			}
 			select {
@@ -139,7 +141,7 @@ func (api *client) runDepth(ctx context.Context, endpoint string) error {
 			return ctx.Err()
 		case item, open := <-incoming:
 			if !open {
-				return errors.New("depth disconnected")
+				return readFailure
 			}
 			if string(item.raw) == "pong" {
 				continue
@@ -179,8 +181,8 @@ func (api *client) runDepth(ctx context.Context, endpoint string) error {
 			}
 			if now.Sub(lastPing) >= 12*time.Second {
 				conn.SetWriteDeadline(now.Add(4 * time.Second))
-				if conn.WriteMessage(websocket.TextMessage, []byte("ping")) != nil {
-					return errors.New("depth ping failed")
+				if err := conn.WriteMessage(websocket.TextMessage, []byte("ping")); err != nil {
+					return networkFailure("depth WS ping", err)
 				}
 				lastPing = now
 			}

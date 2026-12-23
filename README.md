@@ -4,6 +4,12 @@
 
 这里没有交易执行器，也没有账户凭证或交易决策预设。规则怎么写，Webhook 发到哪里，都由使用者自己的配置决定。
 
+## v0.2.0 更新
+
+- 全池规则触发时，Webhook 直接携带实际合约、触发时间、事件 ID 和条件涉及的当前 K 线。`rule test` 也会返回 `candles`，可先核对周期和收盘状态。
+- 二十档盘口 WebSocket 的断线提示区分 DNS、TLS、超时、连接重置和关闭码。Webhook 请求失败时，日志和重试记录不再写入含有路由地址的底层错误。
+- 沿用现有 SQLite 表、规则和路由配置。升级时保留原来的 `TFF_DATA_DIR`，停掉旧进程再切换程序。严格校验 JSON 的接收端需要允许新增字段。
+
 ## 先跑起来
 
 需要 Go 1.25 或更新版本。仓库根目录执行下面几行就行。
@@ -84,6 +90,26 @@ TFF_DATA_DIR=.tff ./tff webhook add \
 TFF_DATA_DIR=.tff ./tff webhook status
 TFF_DATA_DIR=.tff ./tff webhook list
 ```
+
+### 接收端如何识别事件
+
+同一条 `POOL` 规则可能同时触发多个合约。读取 `symbol` 识别实际合约，使用 `event_id` 去重。`observed_ms` 是规则判定时的 Unix 毫秒时间戳。`candles` 按周期展示当前快照，`Closed` 为 `false` 表示该根仍在变化。快照只包含条件求值时有可用数据的显式周期，可能为空。对于引用前一根 K 线或指标的条件，实际参与比较的数值以 `values` 为准。
+
+新事件会在原有 JSON 字段之外加入以下字段（示意节选）。
+
+```json
+{
+  "event_id": "example-event-id",
+  "kind": "CUSTOM_RULE",
+  "symbol": "AAPL-USDT-SWAP",
+  "observed_ms": 1800000001234,
+  "candles": {
+    "1m": {"TS": 1800000000000, "Open": 100, "High": 102, "Low": 99, "Close": 101, "Volume": 520, "Closed": false}
+  }
+}
+```
+
+重试复用原始消息体和 `X-TFF-Event-ID`。升级前已排队的消息只增加这个请求头，消息体保持原样。签名仅覆盖原始消息体，验签后优先使用消息体内的 ID。
 
 触发事件会写入本地 `events` 表，再由投递器异步 POST。失败会指数退避，成功后标记为 `sent`。消息体是 JSON，签名头是 `X-TFF-Signature`，算法是 HMAC-SHA256。接收方可以在自己的服务里按这个规则验签。
 

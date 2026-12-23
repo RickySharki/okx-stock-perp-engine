@@ -77,14 +77,19 @@ func (s *instrument) anchoredVWAP() (float64, bool) {
 	return 0, false
 }
 
-// Include the actual current candle, including its confirmation flag, for each
-// interval referenced by the expression.
-func (m *Market) Candles(symbol string) map[string]bars.Bar {
+// Evaluate collects current candles only for periods used by this condition.
+// The market cache is shared across rules, including their rearm expressions.
+func (m *Market) Evaluate(symbol string, program *Program) (Result, map[string]bars.Bar) {
+	s := m.instrument(symbol)
 	out := map[string]bars.Bar{}
-	for tf, h := range m.instrument(symbol).history {
-		if len(h.all) > 0 {
-			out[tf] = h.all[0]
+	result := program.Eval(func(i Input) (float64, bool) {
+		value, ok := s.resolve(i)
+		if i.TF != "" && ok {
+			if window := s.candles(i.TF, 1); len(window.asOf) > 0 {
+				out[i.TF] = window.asOf[0]
+			}
 		}
-	}
-	return out
+		return value, ok
+	})
+	return result, out
 }
