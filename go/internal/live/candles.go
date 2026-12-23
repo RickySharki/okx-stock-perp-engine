@@ -1,10 +1,12 @@
 package live
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -103,10 +105,34 @@ func (history *series) save(db *sql.DB, symbol, interval string, rows []json.Raw
 }
 
 func (history *series) saveAt(db *sql.DB, symbol, interval string, rows []json.RawMessage, received int64) error {
+	step := Bars[interval] * 60000
+	if step == 0 || symbol == "" {
+		return errors.New("invalid candle series")
+	}
 	realtime := received == 0
 	if realtime {
 		received = time.Now().UnixMilli()
 	}
+	bars := make([]Candle, len(rows))
+	for index, raw := range rows {
+		bar, err := parseBar(raw)
+		if err != nil {
+			return err
+		}
+		bars[len(rows)-1-index] = bar
+	}
+	slices.SortStableFunc(bars, func(left, right Candle) int {
+		if left.TS != right.TS {
+			return cmp.Compare(left.TS, right.TS)
+		}
+		if left.Closed != right.Closed {
+			if left.Closed {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(right.Volume, left.Volume)
+	})
 	next := *history
 	tx, err := db.Begin()
 	if err != nil {
@@ -123,17 +149,16 @@ func (history *series) saveAt(db *sql.DB, symbol, interval string, rows []json.R
 		return err
 	}
 	defer stmt.Close()
-	for index := len(rows) - 1; index >= 0; index-- {
-		bar, err := parseBar(rows[index])
-		if err != nil {
-			return err
+	for index, bar := range bars {
+		if index > 0 && bars[index-1].TS == bar.TS {
+			continue
 		}
 		last := next.current.last
 		if bar.TS < last.TS || bar.TS == last.TS && last.Closed {
 			continue
 		}
 		if bar.TS > last.TS {
-			if last.TS > 0 && (bar.TS-last.TS != Bars[interval]*60000 || !last.Closed) {
+			if last.TS > 0 && (bar.TS-last.TS != step || !last.Closed) {
 				return errGap
 			}
 			next.base = next.current
@@ -143,8 +168,23 @@ func (history *series) saveAt(db *sql.DB, symbol, interval string, rows []json.R
 		if err != nil {
 			return err
 		}
-		if _, err = stmt.Exec(symbol, interval, bar.TS, received, string(body), realtime); err != nil {
+		result, err := stmt.Exec(symbol, interval, bar.TS, received, string(body), realtime)
+		if err != nil {
 			return err
+		}
+		written, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if written == 0 {
+			var stored Candle
+			if err = tx.QueryRow(`SELECT body FROM candles WHERE symbol=? AND bar=? AND ts=?`, symbol, interval, bar.TS).Scan(&body); err != nil {
+				return err
+			}
+			if err = json.Unmarshal(body, &stored); err != nil {
+				return err
+			}
+			next.current = next.base.next(Candle{TS: stored.TS, Open: stored.Open, High: stored.High, Low: stored.Low, Close: stored.Close, Volume: stored.Volume, Quote: stored.Quote, Closed: stored.Closed})
 		}
 	}
 	if err = tx.Commit(); err == nil {

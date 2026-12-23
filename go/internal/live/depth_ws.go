@@ -32,9 +32,10 @@ func (api *client) depthSymbols(ctx context.Context) ([]string, error) {
 }
 
 func (api *client) resetDepth(status string) error {
-	statusErr := api.status("depth", status)
-	_, err := api.db.Exec(`DELETE FROM depth`)
-	return errors.Join(statusErr, err)
+	if _, err := api.db.Exec(`DELETE FROM depth`); err != nil {
+		return errors.Join(err, api.status("depth", "offline"))
+	}
+	return api.status("depth", status)
 }
 
 func (api *client) depthLoop(ctx context.Context) {

@@ -2,6 +2,14 @@
 .tff/
 /tff
 *.db
+*.sqlite*
+*.db-*
+*.db3*
+*.pem
+*.key
+.env.*
+!.env.example
+/reports/
 *.db-shm
 *.db-wal
 *.log

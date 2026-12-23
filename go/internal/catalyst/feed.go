@@ -210,12 +210,17 @@ func stream(ctx context.Context, db *sql.DB, client *http.Client, accept ingest)
 	}
 }
 
+func Init(tx *sql.Tx) error {
+	_, err := tx.Exec(schema)
+	return err
+}
+
 func (engine *Engine) Run(ctx context.Context, db *sql.DB, client *http.Client, agent string) {
 	for ctx.Err() == nil {
-		if err := contextfeed.Init(ctx, db); err == nil {
-			if _, err = db.ExecContext(ctx, schema); err == nil && engine.load(ctx, db) == nil {
-				break
-			}
+		if err := engine.load(ctx, db); err == nil {
+			break
+		} else if ctx.Err() == nil {
+			log.Print("catalyst waiting for stock specs: ", err)
 		}
 		if !wait(ctx, 2*time.Second) {
 			return

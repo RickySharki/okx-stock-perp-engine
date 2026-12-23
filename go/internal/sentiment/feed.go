@@ -32,11 +32,12 @@ type source struct {
 	load   func(context.Context, *http.Client, time.Time) (batch, error)
 }
 
+func Init(tx *sql.Tx) error {
+	_, err := tx.Exec(schema)
+	return err
+}
+
 func Run(ctx context.Context, db *sql.DB, client *http.Client) {
-	if _, err := db.ExecContext(ctx, schema); err != nil {
-		log.Print("buzz schema: ", err)
-		return
-	}
 	var workers sync.WaitGroup
 	for _, feed := range []source{{ape, redditPeriod, loadApe}, {trade, redditPeriod, loadTrade}, {hn, hnPeriod, loadHN}} {
 		workers.Go(func() {

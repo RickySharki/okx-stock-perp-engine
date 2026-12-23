@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -15,7 +16,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"trade/shadow/internal/cli"
@@ -38,11 +42,21 @@ type customRule struct {
 }
 
 type webhookRoute struct {
-	ID      string `json:"id"`
-	URL     string `json:"url"`
-	Secret  string `json:"secret,omitempty"`
-	Enabled bool   `json:"enabled"`
+	ID         string `json:"id"`
+	Generation string `json:"generation,omitempty"`
+	URL        string `json:"url"`
+	Secret     string `json:"secret,omitempty"`
+	Enabled    bool   `json:"enabled"`
 }
+
+func (route webhookRoute) key() string {
+	sum := sha256.Sum256([]byte(route.ID + "\x00" + route.Generation + "\x00" + route.URL))
+	return hex.EncodeToString(sum[:])
+}
+
+const maxRules = 64
+const maxRoutes = 32
+const maxPendingPerRoute = 4096
 
 const eventSchema = `
 CREATE TABLE IF NOT EXISTS events(
@@ -63,6 +77,7 @@ CREATE TABLE IF NOT EXISTS rule_state(
 CREATE TABLE IF NOT EXISTS webhook_deliveries(
 	event_id TEXT NOT NULL,
 	route_id TEXT NOT NULL,
+	route_key TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'pending',
 	attempts INTEGER NOT NULL DEFAULT 0,
 	due INTEGER NOT NULL,
@@ -73,8 +88,21 @@ CREATE INDEX IF NOT EXISTS events_recorded ON events(recorded DESC);
 CREATE INDEX IF NOT EXISTS webhook_due ON webhook_deliveries(status, due);
 `
 
-func ensureSchema(db *sql.DB) error {
-	_, err := db.Exec(eventSchema)
+func Init(tx *sql.Tx) error {
+	if _, err := tx.Exec(eventSchema); err != nil {
+		return err
+	}
+	var present bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('webhook_deliveries') WHERE name='route_key')`).Scan(&present); err != nil {
+		return err
+	}
+	if !present {
+		if _, err := tx.Exec(`ALTER TABLE webhook_deliveries ADD COLUMN route_key TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(`CREATE INDEX IF NOT EXISTS pending_route ON webhook_deliveries(route_key,due) WHERE status='pending';
+	UPDATE webhook_deliveries SET status='disabled',last_error='unverified legacy route' WHERE status='pending' AND route_key=''`)
 	return err
 }
 
@@ -89,23 +117,56 @@ func rulePath(root string) string     { return dataPath(root, "rules.json") }
 func routePath(root string) string    { return dataPath(root, "webhooks.json") }
 func databasePath(root string) string { return dataPath(root, "market.db") }
 
-func readRules(root string) ([]customRule, error) {
-	raw, err := os.ReadFile(rulePath(root))
-	if errors.Is(err, os.ErrNotExist) {
-		return []customRule{}, nil
+func lockConfig(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
 	}
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
-	var list []customRule
-	if json.Unmarshal(raw, &list) != nil || len(list) > 64 {
-		return nil, errors.New("invalid rules configuration")
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		lock.Close()
+		return nil, err
 	}
+	return lock, nil
+}
+
+type ruleCache struct {
+	raw  []byte
+	list []customRule
+}
+
+func readRules(root string) ([]customRule, error) {
+	return new(ruleCache).load(root)
+}
+
+func (cache *ruleCache) load(root string) ([]customRule, error) {
+	raw, err := os.ReadFile(rulePath(root))
+	if errors.Is(err, os.ErrNotExist) {
+		raw, err = []byte("[]"), nil
+	}
+	if err != nil {
+		return cache.list, err
+	}
+	if cache.raw != nil && bytes.Equal(raw, cache.raw) {
+		return cache.list, nil
+	}
+	var list []customRule
+	if json.Unmarshal(raw, &list) != nil || list == nil || len(list) > maxRules {
+		return cache.list, errors.New("invalid rules configuration")
+	}
+	seen := make(map[string]bool)
 	for index := range list {
+		if seen[list[index].ID] {
+			return cache.list, errors.New("duplicate rule id")
+		}
+		seen[list[index].ID] = true
 		if err := list[index].compile(); err != nil {
-			return nil, fmt.Errorf("rule %q: %w", list[index].ID, err)
+			return cache.list, fmt.Errorf("rule %q: %w", list[index].ID, err)
 		}
 	}
+	cache.raw, cache.list = raw, list
 	return list, nil
 }
 
@@ -118,13 +179,15 @@ func readRoutes(root string) ([]webhookRoute, error) {
 		return nil, err
 	}
 	var list []webhookRoute
-	if json.Unmarshal(raw, &list) != nil || len(list) > 32 {
+	if json.Unmarshal(raw, &list) != nil || list == nil || len(list) > maxRoutes {
 		return nil, errors.New("invalid webhook configuration")
 	}
+	seen := make(map[string]bool)
 	for _, route := range list {
-		if route.ID == "" || route.URL == "" {
-			return nil, errors.New("webhook routes require id and url")
+		if strings.TrimSpace(route.ID) == "" || route.URL == "" || seen[route.ID] {
+			return nil, errors.New("webhook routes require a unique id and url")
 		}
+		seen[route.ID] = true
 	}
 	return list, nil
 }
@@ -147,6 +210,9 @@ func writeJSON(path string, value any) error {
 	if err = tmp.Chmod(0600); err == nil {
 		_, err = tmp.Write(raw)
 	}
+	if err == nil {
+		err = tmp.Sync()
+	}
 	if closeErr := tmp.Close(); err == nil {
 		err = closeErr
 	}
@@ -157,10 +223,10 @@ func writeJSON(path string, value any) error {
 }
 
 func (r *customRule) compile() error {
-	if r.ID == "" || len(r.ID) > 128 {
+	if strings.TrimSpace(r.ID) == "" || len(r.ID) > 128 {
 		return errors.New("rule id is required")
 	}
-	if r.Symbol == "" {
+	if strings.TrimSpace(r.Symbol) == "" {
 		return errors.New("symbol is required")
 	}
 	r.Symbol = strings.ToUpper(strings.TrimSpace(r.Symbol))
@@ -204,12 +270,58 @@ func Command(ctx context.Context, root, command string, args []string) error {
 	}
 }
 
+type options struct {
+	id, symbol, expr, rearm, priority, note, url, secret string
+	cooldown                                             int64
+	limit                                                int
+	pending                                              bool
+}
+
+func (opts *options) flags(command string) *flag.FlagSet {
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	switch command {
+	case "rule":
+		flags.StringVar(&opts.id, "id", "", "rule id")
+		flags.StringVar(&opts.symbol, "symbol", "", "symbol or POOL")
+		flags.StringVar(&opts.symbol, "s", "", "symbol or POOL")
+		flags.StringVar(&opts.expr, "expr", "", "boolean expression")
+		flags.StringVar(&opts.rearm, "rearm", "", "optional re-arm expression")
+		flags.StringVar(&opts.priority, "priority", "normal", "normal or high")
+		flags.Int64Var(&opts.cooldown, "cooldown", 300, "cooldown in seconds")
+		flags.StringVar(&opts.note, "note", "", "operator note")
+	case "webhook":
+		flags.StringVar(&opts.id, "id", "", "route id")
+		flags.StringVar(&opts.url, "url", "", "webhook URL")
+		flags.StringVar(&opts.secret, "secret", "", "optional signing secret")
+	case "events":
+		flags.IntVar(&opts.limit, "limit", 50, "maximum events")
+		flags.IntVar(&opts.limit, "n", 50, "maximum events")
+		flags.BoolVar(&opts.pending, "pending", false, "only events with pending delivery")
+	}
+	return flags
+}
+
+func Flags(command string) *flag.FlagSet {
+	return new(options).flags(command)
+}
+
 func ruleCommand(ctx context.Context, root string, args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("rule requires add, test, list, del, enable, disable, or clear")
 	}
 	action := args[0]
+	if action != "test" && action != "list" {
+		lock, err := lockConfig(rulePath(root))
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+	}
 	if action == "list" {
+		if len(args) != 1 {
+			return errors.New("rule list takes no arguments")
+		}
 		list, err := readRules(root)
 		if err != nil {
 			return err
@@ -228,25 +340,21 @@ func ruleCommand(ctx context.Context, root string, args []string, out io.Writer)
 		}
 		return json.NewEncoder(out).Encode([]customRule{})
 	}
-	flags := flag.NewFlagSet("rule", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	var id, symbol, expr, rearm, priority, note string
-	var cooldown int64
-	flags.StringVar(&id, "id", "", "rule id")
-	flags.StringVar(&symbol, "symbol", "", "symbol or POOL")
-	flags.StringVar(&expr, "expr", "", "boolean expression")
-	flags.StringVar(&rearm, "rearm", "", "optional re-arm expression")
-	flags.StringVar(&priority, "priority", "normal", "normal or high")
-	flags.Int64Var(&cooldown, "cooldown", 300, "cooldown in seconds")
-	flags.StringVar(&note, "note", "", "operator note")
+	var opts options
+	flags := opts.flags("rule")
 	if err := flags.Parse(cli.Interspersed(args[1:], map[string]bool{})); err != nil {
 		return err
 	}
+	if flags.NArg() != 0 {
+		return errors.New("unexpected rule arguments")
+	}
+	id, symbol, expr := opts.id, opts.symbol, opts.expr
+	rule := customRule{ID: id, Symbol: symbol, Expr: expr, Rearm: opts.rearm, Priority: opts.priority, Cooldown: opts.cooldown, Enabled: true, Note: opts.note}
 	if action == "test" {
-		if id != "" || symbol == "" || expr == "" || flags.NArg() != 0 {
+		if id != "" || symbol == "" || expr == "" {
 			return errors.New("rule test requires --symbol and --expr")
 		}
-		rule := customRule{Symbol: symbol, Expr: expr}
+		rule.ID = "test"
 		if err := rule.compile(); err != nil {
 			return err
 		}
@@ -265,10 +373,12 @@ func ruleCommand(ctx context.Context, root string, args []string, out io.Writer)
 	}
 	switch action {
 	case "add":
+		if len(list) >= maxRules {
+			return fmt.Errorf("maximum %d rules", maxRules)
+		}
 		if id == "" || symbol == "" || expr == "" || index >= 0 {
 			return errors.New("rule add requires a unique --id, --symbol, and --expr")
 		}
-		rule := customRule{ID: id, Symbol: symbol, Expr: expr, Rearm: rearm, Priority: priority, Cooldown: cooldown, Enabled: true, Note: note}
 		if err := rule.compile(); err != nil {
 			return err
 		}
@@ -317,15 +427,14 @@ func testRule(ctx context.Context, root string, rule customRule, out io.Writer) 
 }
 
 func eventCommand(ctx context.Context, root string, args []string, out io.Writer) error {
-	flags := flag.NewFlagSet("events", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	var limit int
-	var pending bool
-	flags.IntVar(&limit, "limit", 50, "maximum events")
-	flags.IntVar(&limit, "n", 50, "maximum events")
-	flags.BoolVar(&pending, "pending", false, "only events with pending delivery")
-	if err := flags.Parse(cli.Interspersed(args, map[string]bool{"pending": true})); err != nil {
+	var opts options
+	flags := opts.flags("events")
+	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	limit, pending := opts.limit, opts.pending
+	if limit < 1 || limit > 100000 || flags.NArg() != 0 {
+		return errors.New("invalid limit or positional arguments")
 	}
 	db, err := sql.Open("sqlite", "file:"+databasePath(root)+"?mode=ro")
 	if err != nil {
@@ -335,8 +444,8 @@ func eventCommand(ctx context.Context, root string, args []string, out io.Writer
 	query := `SELECT id,kind,symbol,observed,recorded,details FROM events ORDER BY recorded DESC LIMIT ?`
 	if pending {
 		query = `SELECT e.id,e.kind,e.symbol,e.observed,e.recorded,e.details
-			FROM events e JOIN webhook_deliveries d ON d.event_id=e.id
-			WHERE d.status='pending' ORDER BY e.recorded DESC LIMIT ?`
+			FROM events e WHERE EXISTS (SELECT 1 FROM webhook_deliveries d
+			WHERE d.event_id=e.id AND d.status='pending') ORDER BY e.recorded DESC,e.id LIMIT ?`
 	}
 	rows, err := db.QueryContext(ctx, query, limit)
 	if err != nil {
@@ -361,6 +470,9 @@ func eventCommand(ctx context.Context, root string, args []string, out io.Writer
 }
 
 func webhookCommand(root string, args []string, out io.Writer) error {
+	if len(args) > 1 && (args[0] == "clear" || args[0] == "list" || args[0] == "status") {
+		return errors.New("unexpected webhook arguments")
+	}
 	if len(args) == 0 || args[0] == "status" {
 		routes, err := readRoutes(root)
 		if err != nil {
@@ -385,25 +497,30 @@ func webhookCommand(root string, args []string, out io.Writer) error {
 		}
 		return json.NewEncoder(out).Encode(routes)
 	}
+	lock, err := lockConfig(routePath(root))
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if action == "clear" {
 		if err := writeJSON(routePath(root), []webhookRoute{}); err != nil {
 			return err
 		}
 		return json.NewEncoder(out).Encode([]webhookRoute{})
 	}
-	flags := flag.NewFlagSet("webhook", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	var id, url, secret string
-	flags.StringVar(&id, "id", "", "route id")
-	flags.StringVar(&url, "url", "", "webhook URL")
-	flags.StringVar(&secret, "secret", "", "optional signing secret")
+	var opts options
+	flags := opts.flags("webhook")
 	if err := flags.Parse(cli.Interspersed(args[1:], map[string]bool{})); err != nil {
 		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("unexpected webhook arguments")
 	}
 	routes, err := readRoutes(root)
 	if err != nil {
 		return err
 	}
+	id, url, secret := opts.id, opts.url, opts.secret
 	index := -1
 	for current := range routes {
 		if routes[current].ID == id {
@@ -413,10 +530,17 @@ func webhookCommand(root string, args []string, out io.Writer) error {
 	}
 	switch action {
 	case "add":
-		if id == "" || url == "" || index >= 0 {
+		if len(routes) >= maxRoutes {
+			return fmt.Errorf("maximum %d webhook routes", maxRoutes)
+		}
+		if strings.TrimSpace(id) == "" || url == "" || index >= 0 {
 			return errors.New("webhook add requires a unique --id and --url")
 		}
-		routes = append(routes, webhookRoute{ID: id, URL: url, Secret: secret, Enabled: true})
+		request, parseErr := http.NewRequest(http.MethodPost, url, nil)
+		if parseErr != nil || request.URL.Hostname() == "" || (request.URL.Scheme != "http" && request.URL.Scheme != "https") {
+			return errors.New("invalid webhook URL")
+		}
+		routes = append(routes, webhookRoute{ID: id, Generation: rand.Text(), URL: url, Secret: secret, Enabled: true})
 	case "del":
 		if index < 0 {
 			return errors.New("unknown webhook id")
@@ -439,14 +563,12 @@ func webhookCommand(root string, args []string, out io.Writer) error {
 	return json.NewEncoder(out).Encode(routes)
 }
 
-func Run(ctx context.Context, db *sql.DB, root string) {
-	if err := ensureSchema(db); err != nil {
-		return
-	}
+func Run(ctx context.Context, db, reader *sql.DB, root string) {
+	var cache ruleCache
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		if err := poll(ctx, db, root, time.Now().UnixMilli()); err != nil && ctx.Err() == nil {
+		if err := cache.poll(ctx, db, reader, root, time.Now().UnixMilli()); err != nil && ctx.Err() == nil {
 			fmt.Fprintln(os.Stderr, "event poll:", err)
 		}
 		select {
@@ -457,39 +579,55 @@ func Run(ctx context.Context, db *sql.DB, root string) {
 	}
 }
 
-func poll(ctx context.Context, db *sql.DB, root string, now int64) error {
-	ruleset, err := readRules(root)
+type change struct {
+	stateID, eventID, symbol string
+	edge                     rules.Edge
+	body                     string
+}
+
+func (cache *ruleCache) poll(ctx context.Context, db, reader *sql.DB, root string, now int64) error {
+	ruleset, configErr := cache.load(root)
+	if len(ruleset) == 0 {
+		return configErr
+	}
+	routes, err := readRoutes(root)
 	if err != nil {
 		return err
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := reader.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	market := rules.NewMarket(tx, now, nil)
-	routes, routeErr := readRoutes(root)
-	if routeErr != nil {
-		return routeErr
-	}
+	var changes []change
+	var pool []string
 	for _, rule := range ruleset {
 		if !rule.Enabled {
 			continue
 		}
 		symbols := []string{rule.Symbol}
-		if rule.Symbol == "POOL" {
+		if rule.Symbol == "POOL" && pool == nil {
 			rows, queryErr := tx.Query(`SELECT symbol FROM active ORDER BY symbol`)
 			if queryErr != nil {
 				return queryErr
 			}
-			symbols = nil
+			pool = []string{}
 			for rows.Next() {
 				var symbol string
-				if rows.Scan(&symbol) == nil {
-					symbols = append(symbols, symbol)
+				if err := rows.Scan(&symbol); err != nil {
+					rows.Close()
+					return err
 				}
+				pool = append(pool, symbol)
 			}
 			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+		}
+		if rule.Symbol == "POOL" {
+			symbols = pool
 		}
 		for _, symbol := range symbols {
 			result, candles := market.Evaluate(symbol, rule.condition)
@@ -504,6 +642,8 @@ func poll(ctx context.Context, db *sql.DB, root string, now int64) error {
 			if err != nil && err != sql.ErrNoRows {
 				return err
 			}
+			before := edge
+			update := change{stateID: stateID, symbol: symbol}
 			if edge.Advance(now, rule.Cooldown, result, reset) {
 				eventID := eventKey(stateID, now)
 				details := fields{
@@ -515,21 +655,50 @@ func poll(ctx context.Context, db *sql.DB, root string, now int64) error {
 				if marshalErr != nil {
 					return marshalErr
 				}
-				if _, err = tx.Exec(`INSERT OR IGNORE INTO events(id,kind,symbol,observed,recorded,details) VALUES(?,?,?,?,?,?)`, eventID, "CUSTOM_RULE", symbol, now, now, string(raw)); err != nil {
-					return err
-				}
-				for _, route := range routes {
-					if route.Enabled {
-						_, err = tx.Exec(`INSERT OR IGNORE INTO webhook_deliveries(event_id,route_id,due) VALUES(?,?,?)`, eventID, route.ID, now)
-						if err != nil {
-							return err
-						}
-					}
-				}
+				update.eventID, update.body = eventID, string(raw)
 			}
-			_, err = tx.Exec(`INSERT INTO rule_state(id,seen,previous,locked,fired) VALUES(?,?,?,?,?)
-				ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,previous=excluded.previous,locked=excluded.locked,fired=excluded.fired`,
-				stateID, edge.Seen, edge.Previous, edge.Locked, edge.Fired)
+			if edge != before {
+				update.edge = edge
+				changes = append(changes, update)
+			}
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	if len(changes) == 0 {
+		return configErr
+	}
+	return errors.Join(configErr, persist(ctx, db, changes, routes, now))
+}
+
+func persist(ctx context.Context, db *sql.DB, changes []change, routes []webhookRoute, now int64) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, update := range changes {
+		edge := update.edge
+		if _, err = tx.Exec(`INSERT INTO rule_state(id,seen,previous,locked,fired) VALUES(?,?,?,?,?)
+			ON CONFLICT(id) DO UPDATE SET seen=excluded.seen,previous=excluded.previous,locked=excluded.locked,fired=excluded.fired`,
+			update.stateID, edge.Seen, edge.Previous, edge.Locked, edge.Fired); err != nil {
+			return err
+		}
+		if update.eventID == "" {
+			continue
+		}
+		if _, err = tx.Exec(`INSERT INTO events(id,kind,symbol,observed,recorded,details) VALUES(?,?,?,?,?,?)`, update.eventID, "CUSTOM_RULE", update.symbol, now, now, update.body); err != nil {
+			return err
+		}
+		for _, route := range routes {
+			if !route.Enabled {
+				continue
+			}
+			key := route.key()
+			_, err = tx.Exec(`INSERT INTO webhook_deliveries(event_id,route_id,route_key,due,status)
+				SELECT ?,?,?,?,CASE WHEN count(*)>=? THEN 'overflow' ELSE 'pending' END
+				FROM webhook_deliveries WHERE status='pending' AND route_key=?`, update.eventID, route.ID, key, now, maxPendingPerRoute, key)
 			if err != nil {
 				return err
 			}
@@ -549,46 +718,96 @@ func eventKey(ruleID string, now int64) string {
 }
 
 func Deliver(ctx context.Context, db *sql.DB, root string) {
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	busy := map[string]bool{}
+	done := make(chan string, maxRoutes)
+	var previous []webhookRoute
+	var lastSweep time.Time
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	for {
-		if err := deliverOne(ctx, db, root, client, time.Now().UnixMilli()); err != nil && ctx.Err() == nil {
-			fmt.Fprintln(os.Stderr, "webhook delivery:", err)
+	for ctx.Err() == nil {
+		routes, err := readRoutes(root)
+		if err == nil && (!slices.Equal(previous, routes) || time.Since(lastSweep) >= time.Minute) {
+			routes, err = refreshRoutes(ctx, db, root)
+			if err == nil {
+				previous, lastSweep = routes, time.Now()
+			}
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
+		if err != nil && ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "webhook routes:", err)
+		} else if err == nil {
+			for _, route := range routes {
+				if !route.Enabled || busy[route.ID] || len(busy) >= maxRoutes {
+					continue
+				}
+				busy[route.ID] = true
+				workers.Go(func() {
+					defer func() { done <- route.ID }()
+					if err := deliverRoute(ctx, db, route, client, time.Now().UnixMilli()); err != nil && ctx.Err() == nil {
+						fmt.Fprintln(os.Stderr, "webhook delivery:", err)
+					}
+				})
+			}
+		}
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case id := <-done:
+				delete(busy, id)
+			case <-ticker.C:
+				break wait
+			}
 		}
 	}
 }
 
-func deliverOne(ctx context.Context, db *sql.DB, root string, client *http.Client, now int64) error {
+func refreshRoutes(ctx context.Context, db *sql.DB, root string) ([]webhookRoute, error) {
+	lock, err := lockConfig(routePath(root))
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
 	routes, err := readRoutes(root)
+	if err != nil {
+		return nil, err
+	}
+	return routes, retireRoutes(ctx, db, routes)
+}
+
+func retireRoutes(ctx context.Context, db *sql.DB, routes []webhookRoute) error {
+	keys := []string{}
+	for _, route := range routes {
+		if route.Enabled {
+			keys = append(keys, route.key())
+		}
+	}
+	raw, err := json.Marshal(keys)
 	if err != nil {
 		return err
 	}
-	byID := make(map[string]webhookRoute, len(routes))
-	for _, route := range routes {
-		byID[route.ID] = route
-	}
-	var eventID, routeID, details string
+	_, err = db.ExecContext(ctx, `UPDATE webhook_deliveries SET status='disabled',last_error='route no longer active'
+		WHERE status='pending' AND route_key NOT IN (SELECT value FROM json_each(?))`, string(raw))
+	return err
+}
+
+func deliverRoute(ctx context.Context, db *sql.DB, route webhookRoute, client *http.Client, now int64) error {
+	var eventID, details string
+	routeID := route.ID
 	var attempts int
-	err = db.QueryRowContext(ctx, `SELECT event_id,route_id,attempts,e.details
+	err := db.QueryRowContext(ctx, `SELECT event_id,attempts,e.details
 		FROM webhook_deliveries d JOIN events e ON e.id=d.event_id
-		WHERE d.status='pending' AND d.due<=? ORDER BY d.due LIMIT 1`, now).Scan(&eventID, &routeID, &attempts, &details)
+		WHERE d.status='pending' AND d.route_key=? AND d.route_id=? AND d.due<=? ORDER BY d.due LIMIT 1`, route.key(), routeID, now).Scan(&eventID, &attempts, &details)
 	if err == sql.ErrNoRows {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	route, ok := byID[routeID]
-	if !ok || !route.Enabled {
-		_, err = db.Exec(`UPDATE webhook_deliveries SET status='disabled',attempts=attempts+1 WHERE event_id=? AND route_id=?`, eventID, routeID)
-		return err
-	}
+	started := time.Now()
 	body := []byte(details)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, route.URL, bytes.NewReader(body))
 	if err != nil {
@@ -604,7 +823,7 @@ func deliverOne(ctx context.Context, db *sql.DB, root string, client *http.Clien
 		}
 		response, requestErr := client.Do(request)
 		if requestErr == nil {
-			io.Copy(io.Discard, response.Body)
+			io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
 			response.Body.Close()
 			if response.StatusCode >= 200 && response.StatusCode < 300 {
 				_, err = db.Exec(`UPDATE webhook_deliveries SET status='sent',attempts=attempts+1,last_error='' WHERE event_id=? AND route_id=?`, eventID, routeID)
@@ -617,6 +836,6 @@ func deliverOne(ctx context.Context, db *sql.DB, root string, client *http.Clien
 		}
 	}
 	delay := min(int64(60000), int64(1000)<<min(attempts, 6))
-	_, updateErr := db.Exec(`UPDATE webhook_deliveries SET attempts=attempts+1,due=?,last_error=? WHERE event_id=? AND route_id=?`, now+delay, err.Error(), eventID, routeID)
+	_, updateErr := db.Exec(`UPDATE webhook_deliveries SET attempts=attempts+1,due=?,last_error=? WHERE event_id=? AND route_id=? AND status='pending'`, now+time.Since(started).Milliseconds()+delay, err.Error(), eventID, routeID)
 	return errors.Join(err, updateErr)
 }

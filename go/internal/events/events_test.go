@@ -17,6 +17,18 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+func ensureSchema(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := Init(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func TestDeliverOnePostsSignedEvent(t *testing.T) {
 	root := t.TempDir()
 	db, err := sql.Open("sqlite", filepath.Join(root, "market.db"))
@@ -48,16 +60,17 @@ func TestDeliverOnePostsSignedEvent(t *testing.T) {
 		writer.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
-	if err := writeJSON(routePath(root), []webhookRoute{{ID: "test", URL: server.URL, Secret: secret, Enabled: true}}); err != nil {
+	route := webhookRoute{ID: "test", URL: server.URL, Secret: secret, Enabled: true}
+	if err := writeJSON(routePath(root), []webhookRoute{route}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO events VALUES('event','CUSTOM_RULE','AAPL-USDT-SWAP',1,1,?)`, string(body)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO webhook_deliveries(event_id,route_id,due) VALUES('event','test',0)`); err != nil {
+	if _, err := db.Exec(`INSERT INTO webhook_deliveries(event_id,route_id,route_key,due) VALUES('event','test',?,0)`, route.key()); err != nil {
 		t.Fatal(err)
 	}
-	if err := deliverOne(context.Background(), db, root, server.Client(), 1); err != nil {
+	if err := deliverRoute(context.Background(), db, route, server.Client(), 1); err != nil {
 		t.Fatal(err)
 	}
 	var status string
@@ -93,13 +106,14 @@ func TestPoolEventSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := poll(ctx, db, root, 3601000); err != nil {
+	var cache ruleCache
+	if err := cache.poll(ctx, db, db, root, 3601000); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`UPDATE candles SET body=json_set(body,'$.Close',12) WHERE bar='1m'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := poll(ctx, db, root, 3602000); err != nil {
+	if err := cache.poll(ctx, db, db, root, 3602000); err != nil {
 		t.Fatal(err)
 	}
 	var id, raw string
@@ -122,13 +136,14 @@ func TestPoolEventSnapshot(t *testing.T) {
 	if payload.ID != id || payload.Symbol != "AAPL-USDT-SWAP" || payload.Observed != 3602000 || len(payload.Candles) != 1 || bar.Close != 12 || bar.Closed {
 		t.Fatal(raw)
 	}
-	if err := writeJSON(routePath(root), []webhookRoute{{ID: "test", URL: "bad://example.invalid/private-token", Enabled: true}}); err != nil {
+	route := webhookRoute{ID: "test", URL: "bad://example.invalid/private-token", Enabled: true}
+	if err := writeJSON(routePath(root), []webhookRoute{route}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO webhook_deliveries(event_id,route_id,due) VALUES(?,'test',0)`, id); err != nil {
+	if _, err := db.Exec(`INSERT INTO webhook_deliveries(event_id,route_id,route_key,due) VALUES(?,'test',?,0)`, id, route.key()); err != nil {
 		t.Fatal(err)
 	}
-	err = deliverOne(ctx, db, root, http.DefaultClient, 3602001)
+	err = deliverRoute(ctx, db, route, http.DefaultClient, 3602001)
 	if err == nil || strings.Contains(err.Error(), "private-token") {
 		t.Fatal("unsafe transport error")
 	}

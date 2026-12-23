@@ -2,10 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"slices"
 	"strings"
+
+	"trade/shadow/internal/events"
 )
 
 type commandSchema struct {
@@ -24,10 +27,35 @@ type schemaFlag struct {
 	Required bool   `json:"required,omitempty"`
 }
 
+func eventFlags(command string) []schemaFlag {
+	flags := events.Flags(command)
+	var result []schemaFlag
+	flags.VisitAll(func(option *flag.Flag) {
+		if len(option.Name) == 1 {
+			return
+		}
+		value := option.Value.(flag.Getter).Get()
+		item := schemaFlag{Name: option.Name, Type: fmt.Sprintf("%T", value)}
+		if item.Type == "int64" {
+			item.Type = "int"
+		}
+		if option.DefValue != "" {
+			item.Default = value
+		}
+		flags.VisitAll(func(other *flag.Flag) {
+			if len(other.Name) == 1 && other.Value == option.Value {
+				item.Alias = other.Name
+			}
+		})
+		result = append(result, item)
+	})
+	return result
+}
+
 var schemas = []commandSchema{
 	{Command: "schema", ReadOnly: true, Examples: []string{"tff schema"}},
 	{Command: "patrol", ReadOnly: true, Examples: []string{"tff patrol"}},
-	{Command: "daemon", ReadOnly: false, Examples: []string{"tff daemon"}},
+	{Command: "daemon", ReadOnly: false, Flags: []schemaFlag{{Name: "duration", Type: "duration", Default: "0s"}, {Name: "init-only", Type: "bool", Default: false}}, Examples: []string{"tff daemon"}},
 	{Command: "macro", ReadOnly: true, Examples: []string{"tff macro"}},
 	{Command: "doctor", ReadOnly: true},
 	{Command: "top", ReadOnly: true, Flags: []schemaFlag{{Name: "limit", Alias: "n", Type: "int", Default: 20}}},
@@ -37,16 +65,16 @@ var schemas = []commandSchema{
 	{Command: "movers", ReadOnly: true, Flags: []schemaFlag{{Name: "limit", Alias: "n", Type: "int", Default: 20}}},
 	{Command: "connections", ReadOnly: true, Flags: []schemaFlag{{Name: "limit", Alias: "n", Type: "int", Default: 20}}},
 	{Command: "journal", ReadOnly: true, Flags: []schemaFlag{{Name: "limit", Alias: "n", Type: "int", Default: 50}}},
-	{Command: "samples", ReadOnly: true, Flags: []schemaFlag{{Name: "symbol", Alias: "s", Type: "string"}, {Name: "limit", Alias: "n", Type: "int", Default: 20}}},
+	{Command: "samples", ReadOnly: true, Flags: []schemaFlag{{Name: "symbol", Alias: "s", Type: "string"}, {Name: "resource", Type: "string"}, {Name: "limit", Alias: "n", Type: "int", Default: 20}}},
 	{Command: "buzz", ReadOnly: true, Flags: []schemaFlag{{Name: "symbol", Alias: "s", Type: "string"}, {Name: "limit", Alias: "n", Type: "int", Default: 20}}},
 	{Command: "spot", ReadOnly: true, Flags: []schemaFlag{{Name: "limit", Alias: "n", Type: "int", Default: 20}}},
 	{Command: "news", ReadOnly: true, Flags: []schemaFlag{{Name: "limit", Alias: "n", Type: "int", Default: 20}}},
 	{Command: "scan", ReadOnly: true, Flags: []schemaFlag{{Name: "limit", Alias: "n", Type: "int", Default: 20}}},
 	{Command: "catalysts", ReadOnly: true, Flags: []schemaFlag{{Name: "symbol", Alias: "s", Type: "string"}, {Name: "limit", Alias: "n", Type: "int", Default: 20}}},
 	{Command: "sync", ReadOnly: false, Flags: []schemaFlag{{Name: "symbol", Alias: "s", Type: "string", Required: true}, {Name: "bar", Alias: "b", Type: "string", Default: "all"}, {Name: "limit", Alias: "n", Type: "int", Default: 300}}},
-	{Command: "events", ReadOnly: true, Flags: []schemaFlag{{Name: "pending", Type: "bool", Default: false}, {Name: "limit", Alias: "n", Type: "int", Default: 50}}},
-	{Command: "rule", ReadOnly: false, Actions: []string{"test", "list", "add", "del", "enable", "disable", "clear"}},
-	{Command: "webhook", ReadOnly: false, Actions: []string{"status", "list", "add", "del", "enable", "disable", "clear"}},
+	{Command: "events", ReadOnly: true, Flags: eventFlags("events")},
+	{Command: "rule", ReadOnly: false, Flags: eventFlags("rule"), Actions: []string{"test", "list", "add", "del", "enable", "disable", "clear"}},
+	{Command: "webhook", ReadOnly: false, Flags: eventFlags("webhook"), Actions: []string{"status", "list", "add", "del", "enable", "disable", "clear"}},
 }
 
 func emitSchema(command string) error {

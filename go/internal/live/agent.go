@@ -79,7 +79,7 @@ func agentMarket(tx *sql.Tx, symbol, bar string, limit int) error {
 func agentDepth(tx *sql.Tx, symbol string) error {
 	var stamp, received, sequence int64
 	var bids, asks string
-	if err := tx.QueryRow(`SELECT ts,received,seq,bids,asks FROM depth WHERE symbol=?`, symbol).Scan(&stamp, &received, &sequence, &bids, &asks); err != nil {
+	if err := tx.QueryRow(depthQuery+" AND d.symbol=?", symbol).Scan(&symbol, &stamp, &received, &sequence, &bids, &asks); err != nil {
 		return errors.New("depth unavailable")
 	}
 	var bidLevels, askLevels [][]string

@@ -102,25 +102,31 @@ func run() error {
 	case "daemon":
 		return runDaemon(ctx, dir, rest)
 	}
-	allowed := []string{"market", "sync", "top", "spot", "news", "scan", "samples", "buzz", "catalysts", "connections", "movers", "depth", "intel", "macro", "doctor", "journal"}
-	if !slices.Contains(allowed, command) {
+	index := slices.IndexFunc(schemas, func(item commandSchema) bool { return item.Command == command })
+	if index < 0 {
 		return cliError{err: errors.New("unknown command"), code: "unknown_command", suggestions: suggestions(command), usage: "tff schema"}
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var symbol, bar, resource string
-	var limit int
-	defaultBar, defaultLimit := "15m", 20
-	if command == "sync" {
-		defaultBar, defaultLimit = "all", 300
+	limit := 20
+	for _, option := range schemas[index].Flags {
+		for _, name := range []string{option.Name, option.Alias} {
+			if name == "" {
+				continue
+			}
+			switch option.Name {
+			case "limit":
+				flags.IntVar(&limit, name, option.Default.(int), "maximum records")
+			case "bar":
+				flags.StringVar(&bar, name, option.Default.(string), "bar")
+			case "symbol":
+				flags.StringVar(&symbol, name, "", "symbol")
+			case "resource":
+				flags.StringVar(&resource, name, "", "public REST resource")
+			}
+		}
 	}
-	flags.StringVar(&symbol, "symbol", "", "symbol")
-	flags.StringVar(&symbol, "s", "", "symbol")
-	flags.StringVar(&bar, "bar", defaultBar, "bar")
-	flags.StringVar(&bar, "b", defaultBar, "bar")
-	flags.IntVar(&limit, "limit", defaultLimit, "maximum records")
-	flags.IntVar(&limit, "n", defaultLimit, "maximum records")
-	flags.StringVar(&resource, "resource", "", "public REST resource")
 	if err := flags.Parse(cli.Interspersed(rest, map[string]bool{})); err != nil {
 		return err
 	}
@@ -131,7 +137,7 @@ func run() error {
 	if limit < 1 || limit > 100000 || flags.NArg() != 0 {
 		return wrapUsage(command, "invalid limit or positional arguments")
 	}
-	if slices.Contains([]string{"market", "depth", "intel", "sync"}, command) && symbol == "" {
+	if symbol == "" && slices.ContainsFunc(schemas[index].Flags, func(option schemaFlag) bool { return option.Name == "symbol" && option.Required }) {
 		return wrapUsage(command, "this command requires --symbol")
 	}
 	if command == "sync" {
@@ -179,7 +185,8 @@ func runDaemon(ctx context.Context, dir string, rest []string) error {
 	flags := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	duration := flags.Duration("duration", 0, "stop after duration")
-	if err := flags.Parse(rest); err != nil || flags.NArg() != 0 {
+	initOnly := flags.Bool("init-only", false, "initialize the database without connecting to feeds")
+	if err := flags.Parse(rest); err != nil || flags.NArg() != 0 || *duration < 0 || *initOnly && *duration != 0 {
 		return errors.New("invalid daemon arguments")
 	}
 	lock, err := os.OpenFile(filepath.Join(dir, "daemon.lock"), os.O_CREATE|os.O_RDWR, 0600)
@@ -195,6 +202,9 @@ func runDaemon(ctx context.Context, dir string, rest []string) error {
 		return err
 	}
 	defer db.Close()
+	if *initOnly {
+		return live.InitSchema(ctx, db)
+	}
 	if *duration > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, *duration)

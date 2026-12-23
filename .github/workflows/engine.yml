@@ -1,0 +1,51 @@
+name: Market engine
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '25 4 * * 0'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: go/go.sum
+      - run: go vet ./... && go test -race -count=1 -shuffle=on ./...
+        working-directory: go
+      - run: bash scripts/test-cli.sh
+      - run: go test -run '^$' -bench 'BenchmarkRuleReload|BenchmarkReplay' -benchmem ./internal/events ./internal/live
+        working-directory: go
+      - if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        working-directory: go
+        run: |
+          TFF_REPLAY_LONG=1 go test -count=1 -timeout=10m -run '^TestReplayLong$' ./internal/live
+          go test -race -shuffle=on -count=20 -timeout=15m -run 'Test(Replay|Outbox|Delivery|Route|Concurrent|Rule|PublicBootstrap|AtomicDaemon)' ./internal/events ./internal/live
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish verified source release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --repo "$GITHUB_REPOSITORY" --generate-notes

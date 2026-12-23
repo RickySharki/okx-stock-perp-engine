@@ -53,7 +53,7 @@ type frame struct {
 }
 
 func (api *client) get(ctx context.Context, resource string, query url.Values) ([]json.RawMessage, error) {
-	if !getResources[resource] {
+	if _, allowed := getResources[resource]; !allowed {
 		return nil, errors.New("unsupported public resource")
 	}
 	path := "/api/v5/" + resource

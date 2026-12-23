@@ -5,42 +5,25 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"log"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
 
-var getResources = map[string]bool{
-	"public/time":                                            false,
-	"public/instruments":                                     false,
-	"public/mark-price":                                      false,
-	"public/open-interest":                                   false,
-	"public/price-limit":                                     false,
-	"public/position-tiers":                                  false,
-	"public/corporate-actions":                               false,
-	"public/funding-rate":                                    false,
-	"public/funding-rate-history":                            false,
-	"public/premium-history":                                 false,
-	"public/economic-calendar":                               false,
-	"market/tickers":                                         false,
-	"market/ticker":                                          false,
-	"market/books":                                           false,
-	"market/trades":                                          false,
-	"market/index-tickers":                                   false,
-	"market/index-components":                                false,
-	"market/candles":                                         false,
-	"market/history-candles":                                 false,
-	"market/mark-price-candles":                              false,
-	"market/index-candles":                                   false,
-	"rubik/stat/trading-data/support-coin":                   false,
-	"rubik/stat/taker-volume-contract":                       false,
-	"rubik/stat/contracts/long-short-account-ratio":          false,
-	"rubik/stat/contracts/open-interest-volume":              false,
-	"rubik/stat/contracts/open-interest-history":             false,
-	"rubik/stat/contracts/long-short-account-ratio-contract": false,
-	"rubik/stat/contracts/long-short-account-ratio-contract-top-trader":  false,
-	"rubik/stat/contracts/long-short-position-ratio-contract-top-trader": false,
+var getResources = map[string]struct{}{
+	"public/time": {}, "public/instruments": {}, "public/mark-price": {}, "public/open-interest": {},
+	"public/price-limit": {}, "public/position-tiers": {}, "public/corporate-actions": {},
+	"public/funding-rate": {}, "public/funding-rate-history": {}, "public/premium-history": {},
+	"market/tickers": {}, "market/ticker": {}, "market/books": {}, "market/trades": {},
+	"market/index-tickers": {}, "market/index-components": {}, "market/candles": {},
+	"market/history-candles": {}, "market/mark-price-candles": {}, "market/index-candles": {},
+	"rubik/stat/trading-data/support-coin": {}, "rubik/stat/taker-volume-contract": {},
+	"rubik/stat/contracts/long-short-account-ratio": {}, "rubik/stat/contracts/open-interest-volume": {},
+	"rubik/stat/contracts/open-interest-history": {}, "rubik/stat/contracts/long-short-account-ratio-contract": {},
+	"rubik/stat/contracts/long-short-account-ratio-contract-top-trader":  {},
+	"rubik/stat/contracts/long-short-position-ratio-contract-top-trader": {},
 }
 
 func parameters(resource, symbol string) url.Values {
@@ -48,9 +31,9 @@ func parameters(resource, symbol string) url.Values {
 	swap := url.Values{"instType": {"SWAP"}}
 	inst := url.Values{"instId": {symbol}}
 	switch resource {
-	case "public/time", "public/instruments", "public/economic-calendar", "rubik/stat/trading-data/support-coin":
-		return swap
-	case "market/tickers":
+	case "public/time", "rubik/stat/trading-data/support-coin":
+		return nil
+	case "public/instruments", "market/tickers":
 		return swap
 	case "market/index-tickers", "market/index-candles":
 		inst.Set("instId", base+"-USD")
@@ -62,7 +45,7 @@ func parameters(resource, symbol string) url.Values {
 		swap.Set("instFamily", base+"-USDT")
 	case "public/open-interest", "public/mark-price":
 		inst.Set("instType", "SWAP")
-	case "rubik/stat/contracts/long-short-account-ratio", "rubik/stat/contracts/open-interest-volume", "rubik/stat/taker-volume-contract":
+	case "rubik/stat/contracts/long-short-account-ratio", "rubik/stat/contracts/open-interest-volume":
 		inst = url.Values{"ccy": {base}}
 	}
 	if strings.HasPrefix(resource, "rubik/") {
@@ -72,7 +55,7 @@ func parameters(resource, symbol string) url.Values {
 		inst.Set("bar", "5m")
 		inst.Set("limit", "100")
 	}
-	if len(inst) > 0 && inst.Get("instId") == "" {
+	if len(inst) > 0 && inst.Has("instId") && inst.Get("instId") == "" {
 		return swap
 	}
 	return inst
@@ -98,23 +81,28 @@ func (api *client) sample(ctx context.Context, resource, symbol string) error {
 }
 
 func (api *client) enrich(ctx context.Context, symbols []string) {
-	for _, resource := range []string{"public/economic-calendar", "public/corporate-actions"} {
-		if err := api.sample(ctx, resource, ""); err != nil && ctx.Err() == nil {
-			continue
-		}
-	}
 	for _, resource := range []string{"market/books", "rubik/stat/contracts/open-interest-history", "rubik/stat/taker-volume-contract", "market/index-candles", "market/mark-price-candles", "rubik/stat/contracts/long-short-account-ratio-contract", "rubik/stat/contracts/long-short-account-ratio-contract-top-trader", "rubik/stat/contracts/long-short-position-ratio-contract-top-trader", "public/funding-rate-history", "public/premium-history", "public/corporate-actions"} {
+		delay := 150 * time.Millisecond
+		if resource == "public/corporate-actions" {
+			delay = 2100 * time.Millisecond
+		}
+		failures := 0
 		for _, symbol := range symbols {
-			if !pause(ctx, 150*time.Millisecond) {
+			if !pause(ctx, delay) {
 				return
 			}
-			_ = api.sample(ctx, resource, symbol)
+			if err := api.sample(ctx, resource, symbol); err != nil && ctx.Err() == nil {
+				failures++
+			}
+		}
+		if failures > 0 {
+			log.Printf("%s: %d sample requests failed", resource, failures)
 		}
 	}
 }
 
 func Samples(tx *sql.Tx, symbol, resource string, limit int) error {
-	if resource != "" && !getResources[resource] {
+	if _, allowed := getResources[resource]; resource != "" && !allowed {
 		return errors.New("unsupported public resource")
 	}
 	rows, err := tx.Query(`SELECT resource,symbol,received,body FROM samples
@@ -123,30 +111,21 @@ func Samples(tx *sql.Tx, symbol, resource string, limit int) error {
 		return err
 	}
 	defer rows.Close()
-	found := false
+	items := []map[string]any{}
 	for rows.Next() {
 		var name, id, body string
 		var received int64
 		if err := rows.Scan(&name, &id, &received, &body); err != nil {
 			return err
 		}
-		found = true
 		var values []json.RawMessage
 		if err := json.Unmarshal([]byte(body), &values); err != nil {
 			return err
 		}
-		fmt.Printf("%s %s received=%s rows=%d\n", id, name, clock(received), len(values))
-		if resource != "" {
-			for _, value := range values[:min(limit, len(values))] {
-				fmt.Println(string(value))
-			}
-		}
+		items = append(items, map[string]any{"symbol": id, "resource": name, "received": received, "rows": len(values), "data": values[:min(limit, len(values))]})
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if !found {
-		return errors.New("no cached sample")
-	}
-	return nil
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": true, "command": "samples", "items": items})
 }

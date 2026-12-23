@@ -24,17 +24,24 @@ func patrol(ctx context.Context, path string) error {
 	}
 	var active, universe, events int
 	if err = tx.QueryRow(`SELECT count(*) FROM active`).Scan(&active); err != nil {
-		active = 0
+		return err
 	}
 	if err = tx.QueryRow(`SELECT count(*) FROM universe`).Scan(&universe); err != nil {
-		universe = 0
+		return err
 	}
 	if err = tx.QueryRow(`SELECT count(*) FROM events`).Scan(&events); err != nil {
-		events = 0
+		return err
+	}
+	var pending, retries, overflow, disabled, oldest int64
+	if err = tx.QueryRow(`SELECT count(*) FILTER(WHERE status='pending'),count(*) FILTER(WHERE status='pending' AND attempts>0),
+	count(*) FILTER(WHERE status='overflow'),count(*) FILTER(WHERE status='disabled'),
+	coalesce(min(due) FILTER(WHERE status='pending'),?) FROM webhook_deliveries`, now).Scan(&pending, &retries, &overflow, &disabled, &oldest); err != nil {
+		return err
 	}
 	return emitJSON(map[string]any{
 		"ok": true, "command": "patrol", "asOfUtc": time.UnixMilli(now).UTC().Format(time.RFC3339Nano),
 		"feeds": feeds, "activeSymbols": active, "universeSymbols": universe, "events": events,
+		"webhooks": map[string]any{"pending": pending, "retrying": retries, "overflow": overflow, "disabled": disabled, "overdueMs": max(0, now-oldest)},
 	})
 }
 

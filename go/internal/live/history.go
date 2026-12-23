@@ -27,6 +27,9 @@ func (api *client) warm(ctx context.Context, history histories, symbols []string
 			if err != nil {
 				return err
 			}
+			if len(rows) == 0 {
+				return errors.New("empty candle history")
+			}
 			window := &series{}
 			if err := window.save(api.db, symbol, interval, rows); err != nil {
 				return err

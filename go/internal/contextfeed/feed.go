@@ -32,7 +32,9 @@ type batch struct {
 	items  []Article
 }
 
-func Init(ctx context.Context, db *sql.DB) error {
+func Init(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}) error {
 	_, err := db.ExecContext(ctx, schema)
 	return err
 }
@@ -51,18 +53,6 @@ func SaveNews(ctx context.Context, db *sql.DB, name, status string, items []Arti
 func Run(ctx context.Context, db *sql.DB, httpClient *http.Client) {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
-	}
-	for {
-		if err := Init(ctx, db); err == nil {
-			break
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		log.Print("contextfeed: schema unavailable")
-		if !wait(ctx, 10*time.Second) {
-			return
-		}
 	}
 	var workers sync.WaitGroup
 	if transport, ok := httpClient.Transport.(*http.Transport); ok || httpClient.Transport == nil {

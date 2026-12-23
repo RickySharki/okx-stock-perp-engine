@@ -74,7 +74,12 @@ type depthBook struct {
 	dirty, published  bool
 }
 
-func (book *depthBook) apply(action string, update depthUpdate, received int64) error {
+func (book *depthBook) apply(action string, update depthUpdate, received int64) (err error) {
+	defer func() {
+		if err != nil {
+			*book = depthBook{published: book.published}
+		}
+	}()
 	stamp := millis(update.Ts)
 	if update.PrevSeqID == nil || update.SeqID == nil || *update.SeqID < 0 || update.Bids == nil || update.Asks == nil || stamp <= 0 || stamp > received+1000 {
 		return errors.New("invalid depth frame")
@@ -82,7 +87,7 @@ func (book *depthBook) apply(action string, update depthUpdate, received int64) 
 	prev, seq := *update.PrevSeqID, *update.SeqID
 	switch action {
 	case "snapshot":
-		if prev != -1 {
+		if prev != -1 || stamp < book.ts {
 			return errors.New("invalid depth snapshot")
 		}
 		book.bids, book.asks = nil, nil

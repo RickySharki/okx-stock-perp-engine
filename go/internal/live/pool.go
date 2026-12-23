@@ -107,6 +107,14 @@ func (api *client) rotate(ctx context.Context) {
 			sources = append(sources, marketFeeds(hot, "-pool")...)
 			sub, cancel := context.WithCancel(ctx)
 			stop = cancel
+			workers.Go(func() {
+				for sub.Err() == nil {
+					api.enrich(sub, hot)
+					if !pause(sub, 5*time.Minute) {
+						return
+					}
+				}
+			})
 			for _, source := range sources {
 				source := source
 				workers.Go(func() { api.follow(sub, source) })
